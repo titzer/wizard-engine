@@ -11,7 +11,10 @@ def X_ = TestTiers.addTests([
 	("probe_write_local", test_probe_write_local),
 	("gc_after_deopt", test_gc_after_deopt),
 	("frame_var_legacy_catch", test_frame_var_legacy_catch),
-	("frame_var_zero", test_frame_var_zero)
+	("frame_var_zero", test_frame_var_zero),
+	("frame_var_write", test_frame_var_write),
+	("inlined_frame_var_write", test_inlined_frame_var_write),
+	("frame_var_merge", test_frame_var_merge)
 ]);
 
 def test_force_gc_callback(args: Range<Value>) -> HostResult {
@@ -268,5 +271,126 @@ def test_frame_var_zero(i: ExeTester) {
 			def got = Values.render(fv.got[k], _);
 			i.t.fail2("expected frame var %d = 0, got %q", k, got);
 		}
+	}
+}
+
+// Checks that frame variable 0 holds the number of earlier firings, then increments it.
+private class FrameVarCounter extends Probe {
+	var fires: int;
+	var wrong: bool;
+	def fire(dynamicLoc: DynamicLoc) -> ProbeAction {
+		def accessor = dynamicLoc.frame.getFrameAccessor();
+		if (Values.unbox_i(accessor.getFrameVar(0)) != fires) wrong = true;
+		accessor.getWriter().setFrameVar(0, Values.box_i(++fires));
+		return ProbeAction.Continue;
+	}
+}
+
+// A frame variable keeps every value written to it for the whole activation.
+def test_frame_var_write(i: ExeTester) {
+	def p = FrameVarCounter.new();
+	i.sig(SigCache.i_i);
+	i.codev([
+		u8.!(Opcode.LOOP.code), BpTypeCode.EmptyBlock.code,
+		u8.!(Opcode.LOCAL_GET.code), 0,
+		u8.!(Opcode.I32_CONST.code), 1,
+		u8.!(Opcode.I32_SUB.code),
+		u8.!(Opcode.LOCAL_TEE.code), 0,
+		u8.!(Opcode.BR_IF.code), 0,
+		u8.!(Opcode.END.code),
+		u8.!(Opcode.I32_CONST.code), 7
+	]);
+	i.func.frame_var_tags = [BpTypeCode.I32.code];
+	Instrumentation.insertLocalProbe(i.module, i.func.func_index, 3, p);
+
+	i.args_i(20).assert2_i(7);
+	i.t.assert_eq(20, p.fires);
+	i.t.assert_eq(false, p.wrong);
+}
+
+// Checks that frame variable 0 is 0 on entry to each activation, then writes 1 to it.
+private class InlinedFrameVarWriter extends Probe {
+	var fires: int;
+	var wrong: bool;
+	def fire(dynamicLoc: DynamicLoc) -> ProbeAction {
+		def accessor = dynamicLoc.frame.getFrameAccessor();
+		if (accessor.getFrameVar(0) != Values.I32_0) wrong = true;
+		accessor.getWriter().setFrameVar(0, Values.box_i(1));
+		fires++;
+		return ProbeAction.Continue;
+	}
+}
+
+// An inlined callee's frame variable starts at 0 and is written without clobbering the operand
+// above it. The loop calls g(x) = x, probed at its nop with x live.
+def test_inlined_frame_var_write(i: ExeTester) {
+	def depth_before = SpcTuning.maxInlineDepth;
+	SpcTuning.maxInlineDepth = 1;
+	def g = i.newFunction(SigCache.i_i, [u8.!(Opcode.LOCAL_GET.code), 0, u8.!(Opcode.NOP.code)]);
+	g.frame_var_tags = [BpTypeCode.I32.code];
+	i.sig(SigCache.i_i);
+	i.codev([
+		u8.!(Opcode.LOOP.code), BpTypeCode.EmptyBlock.code,
+		u8.!(Opcode.LOCAL_GET.code), 0,
+		u8.!(Opcode.CALL.code), byte.!(g.func_index),
+		u8.!(Opcode.I32_CONST.code), 1,
+		u8.!(Opcode.I32_SUB.code),
+		u8.!(Opcode.LOCAL_TEE.code), 0,
+		u8.!(Opcode.BR_IF.code), 0,
+		u8.!(Opcode.END.code),
+		u8.!(Opcode.I32_CONST.code), 7
+	]);
+	def p = InlinedFrameVarWriter.new();
+	Instrumentation.insertLocalProbe(i.module, g.func_index, 3, p);
+	i.args_i(20).assert2_i(7);
+	SpcTuning.maxInlineDepth = depth_before;
+	i.t.assert_eq(20, p.fires);
+	i.t.assert_eq(false, p.wrong);
+}
+
+// Writes frame variable 0 before an if/else and checks it after the merge at the end.
+def test_frame_var_merge(i: ExeTester) {
+	def setter = FrameVarSetter.new();
+	def checker = FrameVarChecker.new();
+	i.sig(SigCache.i_i);
+	i.codev([
+		u8.!(Opcode.LOCAL_GET.code), 0,
+		u8.!(Opcode.IF.code), BpTypeCode.EmptyBlock.code,
+		u8.!(Opcode.NOP.code),
+		u8.!(Opcode.ELSE.code),
+		u8.!(Opcode.NOP.code),
+		u8.!(Opcode.END.code),
+		u8.!(Opcode.I32_CONST.code), 7
+	]);
+	i.func.frame_var_tags = [BpTypeCode.I32.code];
+	Instrumentation.insertLocalProbe(i.module, i.func.func_index, 1, setter);
+	Instrumentation.insertLocalProbe(i.module, i.func.func_index, 9, checker);
+
+	i.args_i(0).assert2_i(7);
+	i.args_i(1).assert2_i(7);
+	i.t.assert_eq(2, checker.fires);
+	i.t.assert_eq(false, checker.wrong);
+}
+
+// Writes 1 to frame variable 0.
+private class FrameVarSetter extends Probe {
+	def fire(dynamicLoc: DynamicLoc) -> ProbeAction {
+		def accessor = dynamicLoc.frame.getFrameAccessor();
+		def value = Values.box_i(1);
+		accessor.getWriter().setFrameVar(0, value);
+		return ProbeAction.Continue;
+	}
+}
+
+// Checks that frame variable 0 is 1.
+private class FrameVarChecker extends Probe {
+	var fires: int;
+	var wrong: bool;
+	def fire(dynamicLoc: DynamicLoc) -> ProbeAction {
+		def accessor = dynamicLoc.frame.getFrameAccessor();
+		def value = accessor.getFrameVar(0);
+		if (Values.unbox_i(value) != 1) wrong = true;
+		fires++;
+		return ProbeAction.Continue;
 	}
 }
