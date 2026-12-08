@@ -180,10 +180,7 @@ class SinglePassCompiler(xenv: SpcExecEnv, masm: MacroAssembler, regAlloc: RegAl
 
 		// Visit all local declarations.
 		it.dispatchLocalDecls(this);
-
-		if (!FeatureDisable.frameVariables && func.frame_var_tags != null) {
-			for (t in func.frame_var_tags) state.push(tagToKindFlags(t) | IS_CONST, NO_REG, 0);
-		}
+		pushFrameVars(func);
 
 		// Emit function entry probe, if any.
 		if (!FeatureDisable.entryProbes && func.entry_probed) {
@@ -881,6 +878,7 @@ class SinglePassCompiler(xenv: SpcExecEnv, masm: MacroAssembler, regAlloc: RegAl
 
 		// Allocate callee's non-parameter locals
 		it.dispatchLocalDecls(this);
+		pushFrameVars(callee_func);
 
 		// Emit function entry probe, if any.
 		if (whamm == null && !FeatureDisable.entryProbes && func.entry_probed) {
@@ -907,6 +905,15 @@ class SinglePassCompiler(xenv: SpcExecEnv, masm: MacroAssembler, regAlloc: RegAl
 
 		// Restore caller spc context
 		popSpcFrame();
+	}
+	// Allocates frame variables above the function locals.
+	// XXX does not support dynamically changing frame_var_tags in a function
+	def pushFrameVars(func: FuncDecl) {
+		if (FeatureDisable.frameVariables || func.frame_var_tags == null) return;
+		for (t in func.frame_var_tags) {
+			state.push(tagToKindFlags(t) | IS_CONST, NO_REG, 0);
+			state.frame_vars[state.sp - 1] = true;
+		}
 	}
 	def emitCallToReg(sig: SigDecl, func_reg: Reg, vsp_reg: Reg, tmp: Reg, checkHostCall: bool, tailCall: bool) {
 		var retpt = masm.newLabel(it.pc), wasmcall_label = masm.newLabel(it.pc);
@@ -3017,6 +3024,9 @@ class SinglePassCompiler(xenv: SpcExecEnv, masm: MacroAssembler, regAlloc: RegAl
 		masm.popInlineContext();
 
 		var frame = state.frame_stack.pop();
+		// Unmark the frame variables of the popped frame.
+		def base = int.view(frame.local_base_sp);
+		for (i < frame.num_locals) state.frame_vars[base + i] = false;
 		// Restore cached copies from new top frame
 		var current = state.frame_stack.peek();
 		it.reset(current.func).at(current.pc, -1).current();
@@ -3244,6 +3254,8 @@ class SpcFrame {
 class SpcState(regAlloc: RegAlloc) {
 	// Abstract state of the value stack (shared across frames)
 	var state = Array<SpcVal>.new(INITIAL_VALUE_STACK_SIZE);
+	// whether or not value in the abstract stack belongs to a frame variable
+	var frame_vars = Array<bool>.new(INITIAL_VALUE_STACK_SIZE);
 	var sp: u32;
 	var ctl_stack = ArrayStack<SpcControl>.new();
 	// Frame management (for inlining)
@@ -3266,6 +3278,7 @@ class SpcState(regAlloc: RegAlloc) {
 		// initialize parameters
 		var params = sig.params;
 		grow(params.length);
+		for (i < frame_vars.length) frame_vars[i] = false;
 		for (i < params.length) {
 			// params start on the stack and already have tags
 			state[i] = SpcVal(typeToKindFlags(params[i]) | TAG_STORED | IS_STORED, NO_REG, 0);
@@ -3281,6 +3294,7 @@ class SpcState(regAlloc: RegAlloc) {
 		for (j < count) {
 			var k = j + sp;
 			state[k] = SpcVal(flags, NO_REG, 0);
+			frame_vars[k] = false;
 		}
 		sp = nlength;
 	}
@@ -3401,7 +3415,9 @@ class SpcState(regAlloc: RegAlloc) {
 			}
 			var stored = nv.withFlags(STORE_MASK);
 			if ((sv.flags & STORE_MASK) != STORE_MASK) resolver.addMove((slot, stored), (slot, sv));
-			if (spillMode.remember_stored) nv = stored;
+			if (spillMode.remember_stored) {
+				nv = if(frame_vars[slot], SpcVal(nv.kindFlags(STORE_MASK), NO_REG, 0), stored);
+			}
 			state[slot] = nv;
 		}
 		resolver.emitMoves();
@@ -3457,12 +3473,14 @@ class SpcState(regAlloc: RegAlloc) {
 		var sp = this.sp;
 		if (sp >= state.length) grow(8 + state.length * 2);
 		state[sp] = SpcVal(flags, reg, const);
+		frame_vars[sp] = false;
 		this.sp++;
 	}
 	def pushV(v: SpcVal) {
 		var sp = this.sp;
 		if (sp >= state.length) grow(8 + state.length * 2);
 		state[sp] = v;
+		frame_vars[sp] = false;
 		this.sp++;
 		// TODO: check that if .reg is non-zero, IN_REG is true
 		// TODO: check that if .reg is non-zero, regalloc assignment includes top of stack
@@ -3513,6 +3531,7 @@ class SpcState(regAlloc: RegAlloc) {
 	}
 	def grow(nlength: int) {
 		state = Arrays.grow(state, nlength);
+		frame_vars = Arrays.grow(frame_vars, nlength);
 	}
 	def clear() {
 		if (useIVars) regAlloc.forEachAllocatedReg(NO_REG, freeExceptIVar);
