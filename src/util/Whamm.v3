@@ -108,13 +108,15 @@ class FrameVars {
 	def cache = HashMap<u32, int>.new(int.!<u32>, u32.==); // frame vars allocated for this func (id -> slot)
 
 	def add(id: u32, ty: ValueType) -> int {
+		def tag = ValueTypes.kind(ty).code;
 		if (cache.has(id)) {
-			return cache[id];
+			def slot = cache[id];
+			return if(vars[slot] == tag, slot, -1);
 		}
 
 		// create a new frame var
 		def slot = vars.length;
-		vars.put(ValueTypes.kind(ty).code);
+		vars.put(tag);
 		cache[id] = slot;
 		return slot;
 	}
@@ -228,7 +230,7 @@ component Whamm {
 }
 
 // A probe that adapts a Wasm function to be called by the engine-internal probing mechanism.
-class WhammProbe(func: Function, sig: Array<WhammArg>) extends Probe {
+class WhammProbe(func: Function, sig: Array<WhammArg>, results: Array<WhammArg>) extends Probe {
 	var trampoline: TargetCode;
 	// properties set by the spc to make inlining optimization decisions.
 	var swap_checked = false;
@@ -251,6 +253,18 @@ class WhammProbe(func: Function, sig: Array<WhammArg>) extends Probe {
 			args[i] = v;
 		}
 		match (Execute.call(func, args)) {
+			Value(vals) => {
+				// Handle the probe's return values
+				if (results.length > 0) {
+					var w = loc.frame.getFrameAccessor().getWriter();
+					for (i < results.length) {
+						match (results[i]) {
+							FrameVar(slot) => w.setFrameVar(slot, vals[i]);
+							_ => ;
+						}
+					}
+				}
+			}
 			Throw(thrown) => {
 				TraceUtil.renderThrowable(Trace.OUT, thrown);
 				System.error("whamm", "probe threw exception");
@@ -310,6 +324,18 @@ def parseParam0(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> Whamm
 		var params = Whamm.parseParams(r, frame_vars); // TODO: don't allow nested calls.
 		return WhammParam.Call(token, params);
 	}
+	if (r.char == ':' && Strings.equal("fv", token.image)) {
+		// frame variable: fv:<name>
+		r.req1(':');
+		var start = r.pos, end = r.star_rel(0, isIdentChar);
+		if (end == start) {
+			r.fail("expected frame variable name after \"fv:\"");
+			return WhammParam.DynamicLoc;
+		}
+		var name = Arrays.range(r.data, start, end);
+		r.advance(end - start);
+		return parseFrameVarDecl(name, frame_vars);
+	}
 
 	if (Strings.equal("pc", token.image)) return WhammParam.Pc;
 	if (Strings.equal("fid", token.image)) return WhammParam.Func;
@@ -321,7 +347,6 @@ def parseParam0(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> Whamm
 	if (Strings.equal("offset", token.image)) return WhammParam.Offset;
 	if (Strings.equal("instr_count", token.image)) return WhammParam.InstrCount;
 	if (Strings.equal("at_func_end", token.image)) return WhammParam.AtFuncEnd;
-	if (Strings.startsWith(token.image, "fv:")) return parseFrameVarDecl(Arrays.range(token.image, 3, token.image.length), frame_vars);
 
 	r.setFirstError(epos, token.beginLine, token.beginColumn, Strings.format1("unresolved identifier: \"%s\"", token.image));
 	return WhammParam.DynamicLoc;
@@ -345,8 +370,7 @@ def isIdentChar(ch: byte) -> bool {
 	return (ch >= 'a' && ch <= 'z')
 		|| (ch >= 'A' && ch <= 'Z')
 		|| (ch >= '0' && ch <= '9')
-		|| ch == '_' || ch == '$'
-		|| ch == ':';
+		|| ch == '_' || ch == '$';
 }
 def parseFrameVarDecl(fv: string, frame_vars: HashMap<string, WhammParam>) -> WhammParam {
 	if (frame_vars.has(fv)) {
@@ -444,7 +468,7 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 					arg = bindFrameAccessor(op, expParams[i_exp], cv);
 			  	}
 				FrameVar(id) => {
-					arg = bindFrameVar(frame_vars, id, expParams[i_exp]);
+					arg = bindFrameVar(cv, frame_vars, id, expParams[i_exp]);
 				}
 				Pc => { // func scope
 					arg = bindPc(op, expParams[i_exp], cv);
@@ -553,6 +577,22 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 		return args;
 	}
 
+	def bindResults(cv: CodeValidator, frame_vars: FrameVars, expResults: Array<ValueType>,
+			results: Array<WhammResult>) -> Array<WhammArg> {
+		if (expResults.length != results.length) {
+			putErr(Strings.format2("probe returns %d values, but %d results were declared", expResults.length, results.length), cv);
+			return null;
+		}
+		if (results.length == 0) return Whamm.NO_ARGS;
+		var bound = Array<WhammArg>.new(results.length);
+		for (i < results.length) {
+			match (results[i]) {
+				FrameVar(id) => bound[i] = bindFrameVar(cv, frame_vars, id, expResults[i]);
+			}
+		}
+		return bound;
+	}
+
 	private def bindFrameAccessor(op: Opcode, expType: ValueType, cv: CodeValidator) -> WhammArg {
 		if (expType != ValueTypes.EXTERNREF) {
 			errTypeMismatch(WhammParam.Fname, ValueTypes.EXTERNREF, expType, cv);
@@ -561,8 +601,12 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 		return WhammArg.FrameAccessor; // type externref
 	}
 
-	private def bindFrameVar(frame_vars: FrameVars, id: u32, ty: ValueType) -> WhammArg {
+	private def bindFrameVar(cv: CodeValidator, frame_vars: FrameVars, id: u32, ty: ValueType) -> WhammArg {
 		def slot = frame_vars.add(id, ty);
+		if (slot < 0) {
+			putErr(Strings.format1("frame variable reused with conflicting type %q", ty.render), cv);
+			return WhammArg.Null;
+		}
 		return WhammArg.FrameVar(slot);
 	}
 

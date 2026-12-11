@@ -8,7 +8,7 @@
   (func $pred (export "$pred") (param $fid i32) (param $pc i32) (result i32)
     (i32.and
       (i32.eq (local.get $fid) (i32.const 4))
-      (i32.eq (local.get $pc)  (i32.const 26))
+      (i32.eq (local.get $pc)  (i32.const 29))
     )
   )
 
@@ -28,15 +28,15 @@
   ;;       to share a frame variable, the name must match, e.g.:
   (func $probe1 (export "wasm:opcode:loop / $fid_pred(fid) / (fv:$cnt) -> (fv:$cnt)") (param $cnt i32) (result i32)
     ;; $cnt is the same frame var as $probe0's above
-    ;; (if (i32.eq (local.get $cnt) (i32.const 1))
-    ;;     (then
-    ;;         (i32.mul
-    ;;             (local.get $cnt)
-    ;;             (i32.const 100)
-    ;;         )
-    ;;         return
-    ;;     )
-    ;; )
+    (if (i32.eq (local.get $cnt) (i32.const 1))
+        (then
+            (i32.mul
+                (local.get $cnt)
+                (i32.const 100)
+            )
+            return
+        )
+    )
     local.get $cnt
     return
   )
