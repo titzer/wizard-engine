@@ -22,6 +22,7 @@ class WhammMonitor(named_modules: Array<NamedModule>) extends Monitor {
 	var whammInstances: List<WhammInstance>; // XXX: leaky
 	var err: ErrorGen;
 	var haveProbes = false;
+	def frameVarNames = Strings.newMap<WhammParam>(); // frame var name -> param, shared across this module's probes
 
 	new() {
 		if (Trace.whamm) Trace.OUT.put1("parsing whamm monitor: %s", whamm.filename).ln();
@@ -31,7 +32,7 @@ class WhammMonitor(named_modules: Array<NamedModule>) extends Monitor {
 			if (Trace.whamm) Trace.OUT.put2("  export %d: \"%s\" = ", i, name);
 			var func = FuncDecl.!(decl);
 			var r = TextReader.new(whamm.filename, name);
-			var t = Whamm.parseProbePattern(r), params = t.1, pred = t.2;
+			var t = Whamm.parseProbePattern(r, frameVarNames), params = t.1, pred = t.2;
 			if (!r.ok) {
 				// parse error
 				Trace.OUT.put1("whamm warning: export[%d] function name is invalid event pattern", i).ln();
@@ -204,6 +205,7 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 	def binder = WhammVarBinder.new(wi, err);
 	def next_bi = BytecodeIterator.new(); // an auxilliary bytecode iterator used to find the next bytecode.
 	def matchBlocks = wm.blockStarts != null || wm.blockEnds != null;
+	var frame_vars: FrameVars;
 	var func: FuncDecl;
 	var isBlockStart: bool;
 	var instrCount: int;
@@ -217,8 +219,13 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 		this.func = func;
 		next_bi.reset(func);
 		instrCount = 0;
+		frame_vars = FrameVars.new();
 		if (Trace.whamm) Trace.OUT.put1("match %q", func.render(cv.module.names, _)).ln();
 		cv.validateFunc(func, 0); // XXX: can we avoid running full code validation just for func entry?
+		if (frame_vars.vars.length > 0) {
+			func.frame_var_tags = if(func.frame_var_tags == null, frame_vars.vars.copy(),
+				Arrays.concat(func.frame_var_tags, frame_vars.vars.copy()));
+		}
 	}
 	def validatorCallback(cv: CodeValidator, pc: int, opcode: Opcode) {
 		if (Trace.whamm) Trace.OUT.put2(" +%d: %s", pc, opcode.mnemonic).ln();
@@ -243,7 +250,7 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 		var wf = binder.wi.instance.functions[rule.func.func_index];
 		// Check static predicate.
 		if (rule.pred != null) {
-			match (binder.evalCall(rule.pred.call.target, rule.pred.call.params, cv, opcode)) {
+			match (binder.evalCall(rule.pred.call.target, rule.pred.call.params, cv, frame_vars, opcode)) {
 				OK(t, v) => {
 					match (v) {
 						I32(i) => if (i == 0) {
@@ -263,7 +270,7 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 		// Bind arguments to the probe.
 		var args = Whamm.NO_ARGS;
 		if (rule.params.length > 0) {
-			args = binder.bindParams(cv, wf.sig.params, rule.params, opcode, false);
+			args = binder.bindParams(cv, frame_vars, wf.sig.params, rule.params, opcode, false);
 			if (args == null) {
 				// An error occurred in binding the arguments.
 				if (Trace.whamm) Trace.OUT.puts("    => probe not inserted (no match error)").ln();
