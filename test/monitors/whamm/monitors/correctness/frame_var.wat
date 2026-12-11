@@ -17,7 +17,7 @@
   )
 
   ;; Request a frame variable for this probe, gets the value and returns its new value
-  (func $probe0 (export "wasm:opcode:br_if / $pred(fid, pc) / (fv:$cnt) -> ($cnt)") (param $cnt i32) (result i32)
+  (func $probe0 (export "wasm:opcode:br_if / $pred(fid, pc) / (fv:$cnt) -> (fv:$cnt)") (param $cnt i32) (result i32)
     (i32.add
         (local.get $cnt)
         (i32.const 1)
@@ -26,7 +26,7 @@
 
   ;; NOTE: frame variables can be shared between probes (slot lives on the active function frame)
   ;;       to share a frame variable, the name must match, e.g.:
-  (func $probe1 (export "wasm:opcode:loop / $fid_pred(fid) / (fv:$cnt) -> ($cnt)") (param $cnt i32) (result i32)
+  (func $probe1 (export "wasm:opcode:loop / $fid_pred(fid) / (fv:$cnt) -> (fv:$cnt)") (param $cnt i32) (result i32)
     ;; $cnt is the same frame var as $probe0's above
     ;; (if (i32.eq (local.get $cnt) (i32.const 1))
     ;;     (then

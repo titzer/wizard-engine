@@ -28,7 +28,7 @@ type WhammEvent {
 	}
 }
 
-type WhammRule(params: Array<WhammParam>, func: FuncDecl, pred: WhammPredicate) #unboxed;
+type WhammRule(params: Array<WhammParam>, results: Array<WhammResult>, func: FuncDecl, pred: WhammPredicate) #unboxed;
 
 // Represents a declared parameter to a Whamm probe call.
 type WhammParam {
@@ -77,6 +77,17 @@ type WhammParam {
 	}
 }
 
+// Represents a result of a Whamm probe call.
+type WhammResult {
+	case FrameVar(id: u32);
+
+	def render(buf: StringBuilder) -> StringBuilder {
+		match (this) {
+			FrameVar(id) => return buf.put1("fv%d", id);
+		}
+	}
+}
+
 // {WhammParam}s are converted to {WhammArg}s when they are bound at a match site. After a match
 // is determined, some {WhammParam}s are turned into constants (e.g. func, pc), while others (e.g.
 // local slot) have their types determined by the match location. Similarly, calls will be
@@ -103,20 +114,9 @@ class FrameVars {
 
 		// create a new frame var
 		def slot = vars.length;
-		vars.put(to_tag(ty));
+		vars.put(ValueTypes.kind(ty).code);
 		cache[id] = slot;
 		return slot;
-	}
-
-	private def to_tag(ty: ValueType) -> byte {
-		match (ty) {
-			I32 => return BpTypeCode.I32.code;
-			I64 => return BpTypeCode.I64.code;
-			F32 => return BpTypeCode.F32.code;
-			F64 => return BpTypeCode.F64.code;
-			V128 => return BpTypeCode.V128.code;
-			_ => return BpTypeCode.REF.code; // TODO: generalize here!
-		}
 	}
 }
 
@@ -134,9 +134,10 @@ class WhammInstance {
 component Whamm {
 	def NO_PARAMS: Array<WhammParam> = [];
 	def NO_ARGS: Array<WhammArg> = [];
+	def NO_RESULTS: Array<WhammResult> = [];
 
     // Parse a string representing an opcode match with optional parameters.
-	def parseProbePattern(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> (WhammEvent, Array<WhammParam>, WhammPredicate) {
+	def parseProbePattern(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> (WhammEvent, Array<WhammParam>, WhammPredicate, Array<WhammResult>) {
 		var event: WhammEvent = WhammEvent.Null;
 		if (r.optN("wasm:") >= 0) {
 			if (r.optN("opcode:*") >= 0) {
@@ -161,28 +162,20 @@ component Whamm {
 		}
 
 		if (event == WhammEvent.Null) {
-			return (event, NO_PARAMS, null);
+			return (event, NO_PARAMS, null, NO_RESULTS);
 		}
 
 		var pred = if(r.char == '/', parsePredicate(r, frame_vars));
 		r.skipWhitespace();
 		var params = if(r.char == '(', parseParams(r, frame_vars), NO_PARAMS);
-		return (event, params, pred);
+		r.skipWhitespace();
+		var results = if(r.char == '-', parseResults(r, frame_vars), NO_RESULTS);
+		return (event, params, pred, results);
 	}
 	// Parse a string representing Whamm parameters, enclosed in parentheses.
 	// Any parse errors are left in the supplied {TextReader}.
 	def parseParams(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> Array<WhammParam> {
-		var params = Vector<WhammParam>.new();
-		r.req1('(');
-		while (r.ok) {
-			if (r.opt1(')') > 0) break;
-			var p = parseParam0(r, frame_vars);
-			if (!r.ok) break;
-			params.put(p);
-			if (r.opt1(')') > 0) break;
-			r.req1(',');
-		}
-		return params.extract();
+		return parseGroup(r, frame_vars, parseParam0);
 	}
 	// Parse a string representation of a predicate, which is restricted to be
 	// a call, thus "/$func(args)/".
@@ -201,6 +194,36 @@ component Whamm {
 				return null;
 			}
 		}
+	}
+	def parseResults(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> Array<WhammResult> {
+		r.reqN("->");
+		r.skipWhitespace();
+		return parseGroup(r, frame_vars, parseResult);
+	}
+	def parseResult(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> WhammResult {
+		match (parseParam0(r, frame_vars)) {
+			x: WhammParam.FrameVar => {
+				return WhammResult.FrameVar(x.id);
+			}
+			_ => {
+				r.fail("unsupported result type in Whamm probe");
+				var d: WhammResult;
+				return d;
+			}
+		}
+	}
+	def parseGroup<T>(r: TextReader, frame_vars: HashMap<string, WhammParam>, parse: (TextReader, HashMap<string, WhammParam>) -> T) -> Array<T> {
+		var group = Vector<T>.new();
+		r.req1('(');
+		while (r.ok) {
+			if (r.opt1(')') > 0) break;
+			var p = parse(r, frame_vars);
+			if (!r.ok) break;
+			group.put(p);
+			if (r.opt1(')') > 0) break;
+			r.req1(',');
+		}
+		return group.extract();
 	}
 }
 
