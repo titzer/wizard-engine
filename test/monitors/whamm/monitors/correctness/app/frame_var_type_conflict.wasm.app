@@ -1,0 +1,1 @@
+../../../apps/loop0.wasm
