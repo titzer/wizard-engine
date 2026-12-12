@@ -22,6 +22,7 @@ class WhammMonitor(named_modules: Array<NamedModule>) extends Monitor {
 	var whammInstances: List<WhammInstance>; // XXX: leaky
 	var err: ErrorGen;
 	var haveProbes = false;
+	def frameVarNames = Strings.newMap<WhammParam>(); // frame var name -> param, shared across this module's probes
 
 	new() {
 		if (Trace.whamm) Trace.OUT.put1("parsing whamm monitor: %s", whamm.filename).ln();
@@ -31,7 +32,7 @@ class WhammMonitor(named_modules: Array<NamedModule>) extends Monitor {
 			if (Trace.whamm) Trace.OUT.put2("  export %d: \"%s\" = ", i, name);
 			var func = FuncDecl.!(decl);
 			var r = TextReader.new(whamm.filename, name);
-			var t = Whamm.parseProbePattern(r), params = t.1, pred = t.2;
+			var t = Whamm.parseProbePattern(r, frameVarNames), params = t.1, pred = t.2, results = t.3;
 			if (!r.ok) {
 				// parse error
 				Trace.OUT.put1("whamm warning: export[%d] function name is invalid event pattern", i).ln();
@@ -44,35 +45,36 @@ class WhammMonitor(named_modules: Array<NamedModule>) extends Monitor {
 			if (Trace.whamm) {
 				Trace.OUT.put1("matched: %q", t.0.render);
 				if (params.length > 0) Trace.OUT.putTuple(params, WhammParam.render);
+				if (results.length > 0) Trace.OUT.putTuple(results, WhammResult.render);
 				Trace.OUT.ln();
 			}
 			match (t.0) {
 				Null => ; // do nothing
 				AllOpcodes => {
 					for (op in Opcode) {
-						if (op != Opcode.INVALID) addOpcodePattern(op, params, func, pred);
+						if (op != Opcode.INVALID) addOpcodePattern(op, params, results, func, pred);
 					}
 					haveProbes = true;
 				}
 				FuncEntry => {
-					funcEntries = List.new(WhammRule(params, func, pred), funcEntries);
+					funcEntries = List.new(WhammRule(params, results, func, pred), funcEntries);
 					haveProbes = true;
 				}
 				FuncExit => {
-					funcExits = List.new(WhammRule(params, func, pred), funcExits);
-					addOpcodePattern(Opcode.RETURN, params, func, pred);
+					funcExits = List.new(WhammRule(params, results, func, pred), funcExits);
+					addOpcodePattern(Opcode.RETURN, params, results, func, pred);
 					haveProbes = true;
 				}
 				BlockStart => {
-					blockStarts = List.new(WhammRule(params, func, pred), blockStarts);
+					blockStarts = List.new(WhammRule(params, results, func, pred), blockStarts);
 					haveProbes = true;
 				}
 				BlockEnd => {
-					blockEnds = List.new(WhammRule(params, func, pred), blockEnds);
+					blockEnds = List.new(WhammRule(params, results, func, pred), blockEnds);
 					haveProbes = true;
 				}
 				Opcode(op) => {
-					addOpcodePattern(op, params, func, pred);
+					addOpcodePattern(op, params, results, func, pred);
 					haveProbes = true;
 				}
 			}
@@ -87,9 +89,9 @@ class WhammMonitor(named_modules: Array<NamedModule>) extends Monitor {
 		blockStarts = Lists.reverse(blockStarts);
 		blockEnds = Lists.reverse(blockEnds);
 	}
-	private def addOpcodePattern(op: Opcode, params: Array<WhammParam>, func: FuncDecl, pred: WhammPredicate) {
+	private def addOpcodePattern(op: Opcode, params: Array<WhammParam>, results: Array<WhammResult>, func: FuncDecl, pred: WhammPredicate) {
 		if (opcodePatterns == null) opcodePatterns = Array.new(Opcode.count);
-		opcodePatterns[op.tag] = List.new((op, WhammRule(params, func, pred)), opcodePatterns[op.tag]); // XXX: probes added in reverse order
+		opcodePatterns[op.tag] = List.new((op, WhammRule(params, results, func, pred)), opcodePatterns[op.tag]); // XXX: probes added in reverse order
 	}
 	// monitors called on parsed modules
 	def onParse(module: Module, err: ErrorGen) {
@@ -204,6 +206,8 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 	def binder = WhammVarBinder.new(wi, err);
 	def next_bi = BytecodeIterator.new(); // an auxilliary bytecode iterator used to find the next bytecode.
 	def matchBlocks = wm.blockStarts != null || wm.blockEnds != null;
+	var frame_vars: FrameVars;
+	def frameVarProbes: Vector<WhammProbe>; // probes in the current function that reference frame vars
 	var func: FuncDecl;
 	var isBlockStart: bool;
 	var instrCount: int;
@@ -217,8 +221,19 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 		this.func = func;
 		next_bi.reset(func);
 		instrCount = 0;
+		frame_vars = FrameVars.new();
+		frameVarProbes = Vector<WhammProbe>.new();
 		if (Trace.whamm) Trace.OUT.put1("match %q", func.render(cv.module.names, _)).ln();
 		cv.validateFunc(func, 0); // XXX: can we avoid running full code validation just for func entry?
+		if (frame_vars.vars.length > 0) {
+			var base = if(func.frame_var_tags == null, 0, func.frame_var_tags.length);
+			var tags = frame_vars.vars.extract();
+			func.frame_var_tags = if(func.frame_var_tags == null, tags, Arrays.concat(func.frame_var_tags, tags));
+
+			// shift frame var slots in WhammArgs to account for validator-allocated frame vars
+			// (Whamm assumes zero-base during creation)
+			if (base > 0) for (i < frameVarProbes.length) shiftFrameVars(frameVarProbes[i], base);
+		}
 	}
 	def validatorCallback(cv: CodeValidator, pc: int, opcode: Opcode) {
 		if (Trace.whamm) Trace.OUT.put2(" +%d: %s", pc, opcode.mnemonic).ln();
@@ -243,7 +258,7 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 		var wf = binder.wi.instance.functions[rule.func.func_index];
 		// Check static predicate.
 		if (rule.pred != null) {
-			match (binder.evalCall(rule.pred.call.target, rule.pred.call.params, cv, opcode)) {
+			match (binder.evalCall(rule.pred.call.target, rule.pred.call.params, cv, frame_vars, opcode)) {
 				OK(t, v) => {
 					match (v) {
 						I32(i) => if (i == 0) {
@@ -263,15 +278,24 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 		// Bind arguments to the probe.
 		var args = Whamm.NO_ARGS;
 		if (rule.params.length > 0) {
-			args = binder.bindParams(cv, wf.sig.params, rule.params, opcode, false);
+			args = binder.bindParams(cv, frame_vars, wf.sig.params, rule.params, opcode, false);
 			if (args == null) {
 				// An error occurred in binding the arguments.
 				if (Trace.whamm) Trace.OUT.puts("    => probe not inserted (no match error)").ln();
 				return;
 			}
 		}
+		// Bind the results of the probe to any target state they write.
+		var results = binder.bindResults(cv, frame_vars, wf.sig.results, rule.results);
+		if (results == null) {
+			// An error occurred in binding the results.
+			if (Trace.whamm) Trace.OUT.puts("    => probe not inserted (result bind error)").ln();
+			return;
+		}
 		// Arguments bound successfully. Create and insert a probe.
-		var probe = WhammProbe.new(wf, args);
+		var probe = WhammProbe.new(wf, args, results);
+		// Remember probes with frame vars so we can shift their slots after validation
+		if (results.length > 0 || hasFrameVar(args)) frameVarProbes.put(probe);
 		Instrumentation.insertLocalProbe(cv.module, func.func_index, pc, probe);
 		if (binder.probe_id >= 0) binder.wi.app.dyn_probes.set(binder.probe_id, (func.func_index, pc, probe));
 	}
@@ -357,5 +381,19 @@ private class WhammInstrumenter(wm: WhammMonitor, wi: WhammInstance, err: ErrorG
 			END => return cv.topEndLabelIsReferenced();
 			_ => return false;
 		}
+	}
+	private def shiftFrameVars(probe: WhammProbe, base: int) {
+		shiftSlots(probe.sig, base);
+		shiftSlots(probe.results, base);
+	}
+	private def shiftSlots(args: Array<WhammArg>, base: int) {
+		for (i < args.length) match (args[i]) {
+			FrameVar(slot) => args[i] = WhammArg.FrameVar(slot + base);
+			_ => ;
+		}
+	}
+	private def hasFrameVar(args: Array<WhammArg>) -> bool {
+		for (a in args) if (WhammArg.FrameVar.?(a)) return true;
+		return false;
 	}
 }

@@ -1,0 +1,1 @@
+../../../apps/loop_legacy_catch.wasm

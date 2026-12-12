@@ -28,12 +28,13 @@ type WhammEvent {
 	}
 }
 
-type WhammRule(params: Array<WhammParam>, func: FuncDecl, pred: WhammPredicate) #unboxed;
+type WhammRule(params: Array<WhammParam>, results: Array<WhammResult>, func: FuncDecl, pred: WhammPredicate) #unboxed;
 
 // Represents a declared parameter to a Whamm probe call.
 type WhammParam {
 	case DynamicLoc;
 	case FrameAccessor;
+	case FrameVar(id: u32);
 	case Pc;
 	case Func;
 	case OpName;
@@ -52,6 +53,7 @@ type WhammParam {
 		match (this) {
 			DynamicLoc => return buf.puts("loc");
 			FrameAccessor => return buf.puts("frame");
+			FrameVar(id) => return buf.put1("fv%d", id);
 			Pc => return buf.puts("pc");
 			Func => return buf.puts("fid");
 			OpName => return buf.puts("opname");
@@ -75,6 +77,17 @@ type WhammParam {
 	}
 }
 
+// Represents a result of a Whamm probe call.
+type WhammResult {
+	case FrameVar(id: u32);
+
+	def render(buf: StringBuilder) -> StringBuilder {
+		match (this) {
+			FrameVar(id) => return buf.put1("fv%d", id);
+		}
+	}
+}
+
 // {WhammParam}s are converted to {WhammArg}s when they are bound at a match site. After a match
 // is determined, some {WhammParam}s are turned into constants (e.g. func, pc), while others (e.g.
 // local slot) have their types determined by the match location. Similarly, calls will be
@@ -82,9 +95,31 @@ type WhammParam {
 type WhammArg {
 	case Null;
 	case FrameAccessor;
+	case FrameVar(slot: int);
 	case Val(v: Value);
 	case Operand(t: ValueType, i: int);
 	case Local(t: ValueType, i: int);
+}
+
+// Accumulates the frame variables requested for a single function being instrumented, mapping
+// each frame variable's (module-scoped) id to a slot in this function's frame.
+class FrameVars {
+	def vars = Vector<byte>.new(); // the frame vars to add to this func decl
+	def cache = HashMap<u32, int>.new(int.!<u32>, u32.==); // frame vars allocated for this func (id -> slot)
+
+	def add(id: u32, ty: ValueType) -> int {
+		def tag = ValueTypes.kind(ty).code;
+		if (cache.has(id)) {
+			def slot = cache[id];
+			return if(vars[slot] == tag, slot, -1);
+		}
+
+		// create a new frame var
+		def slot = vars.length;
+		vars.put(tag);
+		cache[id] = slot;
+		return slot;
+	}
 }
 
 class WhammPredicate(call: WhammParam.Call) { }
@@ -101,9 +136,10 @@ class WhammInstance {
 component Whamm {
 	def NO_PARAMS: Array<WhammParam> = [];
 	def NO_ARGS: Array<WhammArg> = [];
+	def NO_RESULTS: Array<WhammResult> = [];
 
-	// Parse a string representing an opcode match with optional parameters.
-	def parseProbePattern(r: TextReader) -> (WhammEvent, Array<WhammParam>, WhammPredicate) {
+    // Parse a string representing an opcode match with optional parameters.
+	def parseProbePattern(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> (WhammEvent, Array<WhammParam>, WhammPredicate, Array<WhammResult>) {
 		var event: WhammEvent = WhammEvent.Null;
 		if (r.optN("wasm:") >= 0) {
 			if (r.optN("opcode:*") >= 0) {
@@ -128,35 +164,27 @@ component Whamm {
 		}
 
 		if (event == WhammEvent.Null) {
-			return (event, NO_PARAMS, null);
+			return (event, NO_PARAMS, null, NO_RESULTS);
 		}
 
-		var pred = if(r.char == '/', parsePredicate(r));
+		var pred = if(r.char == '/', parsePredicate(r, frame_vars));
 		r.skipWhitespace();
-		var params = if(r.char == '(', parseParams(r), NO_PARAMS);
-		return (event, params, pred);
+		var params = if(r.char == '(', parseParams(r, frame_vars), NO_PARAMS);
+		r.skipWhitespace();
+		var results = if(r.char == '-', parseResults(r, frame_vars), NO_RESULTS);
+		return (event, params, pred, results);
 	}
 	// Parse a string representing Whamm parameters, enclosed in parentheses.
 	// Any parse errors are left in the supplied {TextReader}.
-	def parseParams(r: TextReader) -> Array<WhammParam> {
-		var params = Vector<WhammParam>.new();
-		r.req1('(');
-		while (r.ok) {
-			if (r.opt1(')') > 0) break;
-			var p = parseParam0(r);
-			if (!r.ok) break;
-			params.put(p);
-			if (r.opt1(')') > 0) break;
-			r.req1(',');
-		}
-		return params.extract();
+	def parseParams(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> Array<WhammParam> {
+		return parseGroup(r, frame_vars, parseParam0);
 	}
 	// Parse a string representation of a predicate, which is restricted to be
 	// a call, thus "/$func(args)/".
-	def parsePredicate(r: TextReader) -> WhammPredicate {
+	def parsePredicate(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> WhammPredicate {
 		r.req1('/');
 		r.skipWhitespace();
-		match (parseParam0(r)) {
+		match (parseParam0(r, frame_vars)) {
 			x: WhammParam.Call => {
 				var pred = WhammPredicate.new(x);
 				r.skipWhitespace();
@@ -169,10 +197,40 @@ component Whamm {
 			}
 		}
 	}
+	def parseResults(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> Array<WhammResult> {
+		r.reqN("->");
+		r.skipWhitespace();
+		return parseGroup(r, frame_vars, parseResult);
+	}
+	def parseResult(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> WhammResult {
+		match (parseParam0(r, frame_vars)) {
+			x: WhammParam.FrameVar => {
+				return WhammResult.FrameVar(x.id);
+			}
+			_ => {
+				r.fail("unsupported result type in Whamm probe");
+				var d: WhammResult;
+				return d;
+			}
+		}
+	}
+	def parseGroup<T>(r: TextReader, frame_vars: HashMap<string, WhammParam>, parse: (TextReader, HashMap<string, WhammParam>) -> T) -> Array<T> {
+		var group = Vector<T>.new();
+		r.req1('(');
+		while (r.ok) {
+			if (r.opt1(')') > 0) break;
+			var p = parse(r, frame_vars);
+			if (!r.ok) break;
+			group.put(p);
+			if (r.opt1(')') > 0) break;
+			r.req1(',');
+		}
+		return group.extract();
+	}
 }
 
 // A probe that adapts a Wasm function to be called by the engine-internal probing mechanism.
-class WhammProbe(func: Function, sig: Array<WhammArg>) extends Probe {
+class WhammProbe(func: Function, sig: Array<WhammArg>, results: Array<WhammArg>) extends Probe {
 	var trampoline: TargetCode;
 	// properties set by the spc to make inlining optimization decisions.
 	var swap_checked = false;
@@ -186,6 +244,7 @@ class WhammProbe(func: Function, sig: Array<WhammArg>) extends Probe {
 			var v: Value;
 			match (sig[i]) {
 				FrameAccessor => v = Value.Ref(loc.frame.getFrameAccessor().getMetaRef());
+				FrameVar(slot) => v = loc.frame.getFrameAccessor().getFrameVar(slot);
 				Val(val) => v = val;
 				Operand(t, i) => v = loc.frame.getFrameAccessor().getOperand(i);
 				Local(t, i) => v = loc.frame.getFrameAccessor().getLocal(i);
@@ -194,6 +253,18 @@ class WhammProbe(func: Function, sig: Array<WhammArg>) extends Probe {
 			args[i] = v;
 		}
 		match (Execute.call(func, args)) {
+			Value(vals) => {
+				// Handle the probe's return values
+				if (results.length > 0) {
+					var w = loc.frame.getFrameAccessor().getWriter();
+					for (i < results.length) {
+						match (results[i]) {
+							FrameVar(slot) => w.setFrameVar(slot, vals[i]);
+							_ => ;
+						}
+					}
+				}
+			}
 			Throw(thrown) => {
 				TraceUtil.renderThrowable(Trace.OUT, thrown);
 				System.error("whamm", "probe threw exception");
@@ -233,7 +304,7 @@ class WhammProbe(func: Function, sig: Array<WhammArg>) extends Probe {
 	}
 }
 
-def parseParam0(r: TextReader) -> WhammParam {
+def parseParam0(r: TextReader, frame_vars: HashMap<string, WhammParam>) -> WhammParam {
 	var i = r.star_rel(0, isAlphaOrUnderscore);
 	var id = r.data[r.pos ... i];
 	if (Ranges.equal("arg", id)) return parseUint(r, i, WhammParam.Arg);
@@ -250,8 +321,20 @@ def parseParam0(r: TextReader) -> WhammParam {
 	var epos = r.pos;
 	var token = r.readToken(i - r.pos);
 	if (r.char == '(') {
-		var params = Whamm.parseParams(r); // TODO: don't allow nested calls.
+		var params = Whamm.parseParams(r, frame_vars); // TODO: don't allow nested calls.
 		return WhammParam.Call(token, params);
+	}
+	if (r.char == ':' && Strings.equal("fv", token.image)) {
+		// frame variable: fv:<name>
+		r.req1(':');
+		var start = r.pos, end = r.star_rel(0, isIdentChar);
+		if (end == start) {
+			r.fail("expected frame variable name after \"fv:\"");
+			return WhammParam.DynamicLoc;
+		}
+		var name = Arrays.range(r.data, start, end);
+		r.advance(end - start);
+		return parseFrameVarDecl(name, frame_vars);
 	}
 
 	if (Strings.equal("pc", token.image)) return WhammParam.Pc;
@@ -289,6 +372,16 @@ def isIdentChar(ch: byte) -> bool {
 		|| (ch >= '0' && ch <= '9')
 		|| ch == '_' || ch == '$';
 }
+def parseFrameVarDecl(fv: string, frame_vars: HashMap<string, WhammParam>) -> WhammParam {
+	if (frame_vars.has(fv)) {
+		return frame_vars[fv];
+	}
+
+	// this is a new frame var
+	def v = WhammParam.FrameVar(u32.!(frame_vars.len()));
+	frame_vars[fv] = v;
+	return v;
+}
 
 def debug(r: TextReader, where: string) {
 	Trace.OUT.puts(where).ln();
@@ -312,7 +405,7 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 		buffer_next = buffer_start;
 	}
 
-	def evalCall(target: Token, params: Array<WhammParam>, cv: CodeValidator, op: Opcode) -> CallResult {
+	def evalCall(target: Token, params: Array<WhammParam>, cv: CodeValidator, frame_vars: FrameVars, op: Opcode) -> CallResult {
 		def exports = wi.instance.module.exports;
 		def func = lookupExportedFunction(target.image);
 		if (func == null) {
@@ -320,7 +413,7 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 			return CallResult.Fail;
 		}
 
-		def whammArgs = bindParams(cv, func.sig.params, params, op, true);
+		def whammArgs = bindParams(cv, frame_vars, func.sig.params, params, op, true);
 		if (whammArgs == null) return CallResult.Fail;	// propagating error, not a good idea
 		def args = if(whammArgs.length == 0, Values.NONE, Array<Value>.new(whammArgs.length));
 
@@ -351,7 +444,7 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 		}
 	}
 
-	def bindParams(cv: CodeValidator, expParams: Array<ValueType>,
+	def bindParams(cv: CodeValidator, frame_vars: FrameVars, expParams: Array<ValueType>,
 			params: Array<WhammParam>, op: Opcode, nested: bool) -> Array<WhammArg> {
 		var args = Array<WhammArg>.new(expParams.length);
 		// calls to lazily perform (only if we have a match)
@@ -374,6 +467,9 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 					}
 					arg = bindFrameAccessor(op, expParams[i_exp], cv);
 			  	}
+				FrameVar(id) => {
+					arg = bindFrameVar(cv, frame_vars, id, expParams[i_exp]);
+				}
 				Pc => { // func scope
 					arg = bindPc(op, expParams[i_exp], cv);
 				}
@@ -452,7 +548,7 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 						return null;
 					}
 					// Call this function only if we have a match!
-					callsToEval = List.new((fun => args[i_exp] = bindCallResult(target, params, op, expParams[i_exp], cv)),
+					callsToEval = List.new((fun => args[i_exp] = bindCallResult(target, params, op, expParams[i_exp], cv, frame_vars)),
 						callsToEval);
 					i_whamm++; i_exp++;
 					continue;
@@ -481,12 +577,37 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 		return args;
 	}
 
+	def bindResults(cv: CodeValidator, frame_vars: FrameVars, expResults: Array<ValueType>,
+			results: Array<WhammResult>) -> Array<WhammArg> {
+		if (expResults.length != results.length) {
+			putErr(Strings.format2("probe returns %d values, but %d results were declared", expResults.length, results.length), cv);
+			return null;
+		}
+		if (results.length == 0) return Whamm.NO_ARGS;
+		var bound = Array<WhammArg>.new(results.length);
+		for (i < results.length) {
+			match (results[i]) {
+				FrameVar(id) => bound[i] = bindFrameVar(cv, frame_vars, id, expResults[i]);
+			}
+		}
+		return bound;
+	}
+
 	private def bindFrameAccessor(op: Opcode, expType: ValueType, cv: CodeValidator) -> WhammArg {
 		if (expType != ValueTypes.EXTERNREF) {
 			errTypeMismatch(WhammParam.Fname, ValueTypes.EXTERNREF, expType, cv);
 			return WhammArg.Null;
 		}
 		return WhammArg.FrameAccessor; // type externref
+	}
+
+	private def bindFrameVar(cv: CodeValidator, frame_vars: FrameVars, id: u32, ty: ValueType) -> WhammArg {
+		def slot = frame_vars.add(id, ty);
+		if (slot < 0) {
+			putErr(Strings.format1("frame variable reused with conflicting type %q", ty.render), cv);
+			return WhammArg.Null;
+		}
+		return WhammArg.FrameVar(slot);
 	}
 
 	private def bindPc(op: Opcode, expType: ValueType, cv: CodeValidator) -> WhammArg {
@@ -730,9 +851,9 @@ class WhammVarBinder(wi: WhammInstance, err: ErrorGen) {
 		return WhammArg.Local(t, n);
 	}
 
-	private def bindCallResult(target: Token, params: Array<WhammParam>, op: Opcode, expType: ValueType, cv: CodeValidator) -> WhammArg {
+	private def bindCallResult(target: Token, params: Array<WhammParam>, op: Opcode, expType: ValueType, cv: CodeValidator, frame_vars: FrameVars) -> WhammArg {
 		var arg: WhammArg;
-		match (evalCall(target, params, cv, op)) {
+		match (evalCall(target, params, cv, frame_vars, op)) {
 			Fail => {
 				if (Trace.whamm) Trace.OUT.ln().put1("    no match: static function '%s' threw exception", target.image).ln();
 				return WhammArg.Null;
