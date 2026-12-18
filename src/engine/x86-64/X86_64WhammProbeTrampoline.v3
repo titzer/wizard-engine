@@ -5,19 +5,21 @@ def env = X86_64MasmRegs.INT_EXEC_ENV;
 def PAGE_SIZE_i: int = 4096;
 def default_target_code: X86_64SpcModuleCode;
 var trampoline_code: X86_64SpcModuleCode;
-var trampoline_entries: List<(Array<WhammArg>, Pointer)>;
+var trampoline_entries: List<(Array<WhammArg>, int, Pointer)>;
 
 component X86_64WhammTrampoline {
 	// Make a trampoline for the given {probe} by first looking for a trampoline with an identical
 	// signature, or generating one if a previous one doesn't exist.
-	def makeTrampoline(probe: WhammProbe, ic: X86_64InterpreterCode) {
+	def makeTrampoline(probe: WhammProbe, num_locals: int, ic: X86_64InterpreterCode) {
 		if (trampoline_code == default_target_code) allocateCodeForTrampoline();
 		var whamm_sig = probe.sig;
-		var entry_ptr = getEntry(whamm_sig);
-		if (entry_ptr == Pointer.NULL) entry_ptr = genTrampolineCode(whamm_sig, ic);
+		// trampolines can share code if their frame var offsets are equal
+		var key_locals = if(hasFrameVar(whamm_sig), num_locals, 0);
+		var entry_ptr = getEntry(whamm_sig, key_locals);
+		if (entry_ptr == Pointer.NULL) entry_ptr = genTrampolineCode(whamm_sig, num_locals, key_locals, ic);
 		probe.trampoline = TargetCode(entry_ptr);
 	}
-	def genTrampolineCode(whamm_sig: Array<WhammArg>, ic: X86_64InterpreterCode) -> Pointer {
+	def genTrampolineCode(whamm_sig: Array<WhammArg>, num_locals: int, key_locals: int, ic: X86_64InterpreterCode) -> Pointer {
 		var w = DataWriter.new();
 		var masm = X86_64MacroAssembler.new(w, X86_64MasmRegs.CONFIG);
 		var valuerep = masm.valuerep;
@@ -86,8 +88,10 @@ component X86_64WhammTrampoline {
 					masm.emit_mov_m_m(ValueKind.I32, slot_tag_addr, src_tag_addr); // XXX: tag is only a byte
 				}
 				FrameVar(t, slot) => {
-					var src_addr = MasmAddr(env.vfp, slot * valuerep.slot_size + valuerep.tag_size);
-					var src_tag_addr = MasmAddr(env.vfp, slot * valuerep.slot_size);
+					// offset slot index by number of func locals
+					var fv_slot = num_locals + slot;
+					var src_addr = MasmAddr(env.vfp, fv_slot * valuerep.slot_size + valuerep.tag_size);
+					var src_tag_addr = MasmAddr(env.vfp, fv_slot * valuerep.slot_size);
 					var kind = ValueTypes.kind(t);
 					masm.emit_mov_m_m(kind, slot_addr, src_addr);
 					masm.emit_mov_m_m(ValueKind.I32, slot_tag_addr, src_tag_addr); // XXX: tag is only a byte
@@ -101,19 +105,24 @@ component X86_64WhammTrampoline {
 		masm.emit_mov_r_l(env.tmp0, (ic.start + ic.header.whammReentryOffset) - Pointer.NULL);
 		masm.emit_jump_r(env.tmp0);
 		var addr = setTrampolineCode(masm);
-		trampoline_entries = List<(Array<WhammArg>, Pointer)>.new((whamm_sig, addr), trampoline_entries);
+		trampoline_entries = List<(Array<WhammArg>, int, Pointer)>.new((whamm_sig, key_locals, addr), trampoline_entries);
 		return addr;
 	}
 }
 
-def getEntry(sig: Array<WhammArg>) -> Pointer {
+def getEntry(sig: Array<WhammArg>, key_locals: int) -> Pointer {
 	// XXX: use a HashMap
 	for (entry = trampoline_entries; entry != null; entry = entry.tail) {
-		if (Arrays.equal(entry.head.0, sig)) {
-			return entry.head.1;
+		if (entry.head.1 == key_locals && Arrays.equal(entry.head.0, sig)) {
+			return entry.head.2;
 		}
 	}
 	return Pointer.NULL;
+}
+
+def hasFrameVar(sig: Array<WhammArg>) -> bool {
+	for (a in sig) if (WhammArg.FrameVar.?(a)) return true;
+	return false;
 }
 
 def allocateCodeForTrampoline() {
