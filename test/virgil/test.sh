@@ -33,7 +33,7 @@ fi
 
 LOG=$T/regress.sh.log
 if [ $PROGRESS_PIPE = 1 ]; then
-    run_batched $BATCHING $CMD $TESTS | tee $LOG | $PROGRESS
+    run_batched $BATCHING "$CMD" $TESTS | tee $LOG | $PROGRESS
 else
-    run_batched $BATCHING $CMD $TESTS | tee $LOG
+    run_batched $BATCHING "$CMD" $TESTS | tee $LOG
 fi
