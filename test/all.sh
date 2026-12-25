@@ -59,6 +59,7 @@ function do_script() {
     script=$1
     $SCRIPT_LOC/${script}.sh || exit_if_failure $?
     if [[ "$TEST_TARGET" = "x86-64-linux" && $DEFAULT_MODES = 1 ]]; then
+        TEST_MODE=int $SCRIPT_LOC/${script}.sh || exit_if_failure $?
         TEST_MODE=jit $SCRIPT_LOC/${script}.sh || exit_if_failure $?
         TEST_MODE=lazy $SCRIPT_LOC/${script}.sh || exit_if_failure $?
         TEST_MODE=dyn $SCRIPT_LOC/${script}.sh || exit_if_failure $?
